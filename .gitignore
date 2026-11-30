@@ -19,3 +19,6 @@ onnx_model/
 
 # Render environment
 venv_render/
+
+# Docker image archives
+*.tar
