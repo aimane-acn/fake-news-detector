@@ -1,0 +1,53 @@
+
+# Git
+.git/
+.gitignore
+
+# Virtual environments
+venv/
+venv_render/
+.venv/
+env/
+
+# Python cache
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+
+# Local models
+bert_model/
+onnx_model/
+fake_news_model.joblib
+*.safetensors
+*.onnx
+*.pth
+*.pt
+
+# Dataset
+dataset/
+*.csv
+
+# Training and export scripts
+train.py
+export_onnx.py
+main.py
+requirements.txt
+
+# Environment variables
+.env
+.env.*
+
+# Local cache
+.cache/
+
+# IDE
+.vscode/
+.idea/
+
+# Operating system
+.DS_Store
+Thumbs.db
+
+# Documentation
+README.md
