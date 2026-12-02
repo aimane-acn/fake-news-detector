@@ -1,24 +1,39 @@
 venv/
+venv_render/
+.venv/
+env/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
 
 # Python
 __pycache__/
 *.pyc
+*.pyo
+.pytest_cache/
 
-
-# Model files
+# Model files & Hugging Face cache
 bert_model/
+onnx_model/
+.cache/
+*.onnx
+*.safetensors
+*.pth
+*.pt
+*.joblib
 
 # Dataset (optional)
 dataset/
+*.csv
+
+# Archives
+*.tar
+*.zip
 
 # OS
 .DS_Store
 Thumbs.db
-# ONNX models
-onnx_model/
-
-# Render environment
-venv_render/
-
-# Docker image archives
-*.tar

@@ -19,30 +19,38 @@ No PyTorch, Transformers, Pandas or Scikit-learn required.
 
 import os
 import re
+import math
+import json
 import time
+import zlib
+import socket
 import asyncio
 import logging
+import ipaddress
 import threading
 
+from collections import OrderedDict, deque
 from pathlib import Path
 from datetime import datetime, timezone
 from dataclasses import dataclass
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from urllib.parse import urlsplit
 
 import numpy as np
 import onnxruntime as ort
 import httpx
+import httpcore
 import uvicorn
 
 from bs4 import BeautifulSoup
 from huggingface_hub import hf_hub_download
 from tokenizers import BertWordPieceTokenizer
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from fastapi.concurrency import run_in_threadpool
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from pydantic import BaseModel, Field
 
@@ -74,10 +82,24 @@ MAX_LENGTH = 128
 
 MAX_TEXT_LENGTH = 100000
 
+DEFAULT_MAX_RESPONSE_SIZE_MB = 5.0
+MIN_RESPONSE_SIZE_MB = 1.0
+MAX_RESPONSE_SIZE_MB_CAP = 8.0
+
+DEFAULT_MAX_REQUEST_BODY_BYTES = 512 * 1024
+MIN_REQUEST_BODY_BYTES = 16 * 1024
+MAX_REQUEST_BODY_BYTES_CAP = 2 * 1024 * 1024
+
+SEMAPHORE_ACQUIRE_TIMEOUT_SEC = 1.5
+
 PORT = int(os.getenv("PORT", "8000"))
 
 ENABLE_URL_SCRAPING = os.getenv(
     "ENABLE_URL_SCRAPING", "false"
+).strip().lower() == "true"
+
+TRUST_PROXY_HEADERS = os.getenv(
+    "TRUST_PROXY_HEADERS", "false"
 ).strip().lower() == "true"
 
 ALLOWED_ORIGINS = [
@@ -113,6 +135,327 @@ logging.basicConfig(
 )
 
 logger = logging.getLogger(__name__)
+
+
+def resolve_max_response_size_bytes() -> int:
+    """Resolve MAX_RESPONSE_SIZE_MB with a strict [1, 8] MiB security ceiling."""
+    raw = os.getenv("MAX_RESPONSE_SIZE_MB")
+    if raw is None or not raw.strip():
+        mb = DEFAULT_MAX_RESPONSE_SIZE_MB
+    else:
+        try:
+            mb = float(raw.strip())
+        except ValueError:
+            logger.warning(
+                "[CONFIG] Invalid MAX_RESPONSE_SIZE_MB=%r; "
+                "falling back to %.1f MiB.",
+                raw,
+                DEFAULT_MAX_RESPONSE_SIZE_MB,
+            )
+            mb = DEFAULT_MAX_RESPONSE_SIZE_MB
+
+    if mb < MIN_RESPONSE_SIZE_MB:
+        logger.warning(
+            "[CONFIG] MAX_RESPONSE_SIZE_MB=%.2f below minimum; "
+            "clamping to %.1f MiB.",
+            mb,
+            MIN_RESPONSE_SIZE_MB,
+        )
+        mb = MIN_RESPONSE_SIZE_MB
+    elif mb > MAX_RESPONSE_SIZE_MB_CAP:
+        logger.warning(
+            "[CONFIG] MAX_RESPONSE_SIZE_MB=%.2f exceeds ceiling; "
+            "clamping to %.1f MiB.",
+            mb,
+            MAX_RESPONSE_SIZE_MB_CAP,
+        )
+        mb = MAX_RESPONSE_SIZE_MB_CAP
+
+    return int(mb * 1024 * 1024)
+
+
+MAX_RESPONSE_SIZE = resolve_max_response_size_bytes()
+
+
+def resolve_int_env(
+    name: str,
+    default: int,
+    minimum: int,
+    maximum: int,
+) -> int:
+    """Parse an integer environment variable and clamp it to [minimum, maximum]."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        logger.warning(
+            "[CONFIG] Invalid %s=%r; falling back to %d.",
+            name,
+            raw,
+            default,
+        )
+        return default
+
+    if value < minimum:
+        logger.warning(
+            "[CONFIG] %s=%d below minimum; clamping to %d.",
+            name,
+            value,
+            minimum,
+        )
+        return minimum
+    if value > maximum:
+        logger.warning(
+            "[CONFIG] %s=%d exceeds ceiling; clamping to %d.",
+            name,
+            value,
+            maximum,
+        )
+        return maximum
+    return value
+
+
+MAX_REQUEST_BODY_BYTES = resolve_int_env(
+    "MAX_REQUEST_BODY_BYTES",
+    DEFAULT_MAX_REQUEST_BODY_BYTES,
+    MIN_REQUEST_BODY_BYTES,
+    MAX_REQUEST_BODY_BYTES_CAP,
+)
+
+RATE_LIMIT_PREDICT_PER_MIN = resolve_int_env(
+    "RATE_LIMIT_PREDICT_PER_MIN", 20, 1, 1000
+)
+
+RATE_LIMIT_URL_PER_MIN = resolve_int_env(
+    "RATE_LIMIT_URL_PER_MIN", 5, 1, 1000
+)
+
+RATE_LIMIT_GLOBAL_PER_MIN = resolve_int_env(
+    "RATE_LIMIT_GLOBAL_PER_MIN", 60, 1, 5000
+)
+
+RATE_LIMIT_MAX_CLIENTS = resolve_int_env(
+    "RATE_LIMIT_MAX_CLIENTS", 2000, 50, 50000
+)
+
+
+# ============================================================
+# Rate Limiting & Request Size Protection
+# ============================================================
+
+def get_client_identifier(request: Request) -> str:
+    """
+    Determine client IP safely.
+    Only honors proxy headers when TRUST_PROXY_HEADERS=true, reading the
+    rightmost valid IP from X-Forwarded-For to resist client header spoofing.
+    """
+    if TRUST_PROXY_HEADERS:
+        xff = request.headers.get("x-forwarded-for", "")
+        if xff:
+            parts = [part.strip() for part in xff.split(",") if part.strip()]
+            for candidate in reversed(parts):
+                try:
+                    return str(ipaddress.ip_address(candidate))
+                except ValueError:
+                    continue
+
+        x_real_ip = request.headers.get("x-real-ip", "").strip()
+        if x_real_ip:
+            try:
+                return str(ipaddress.ip_address(x_real_ip))
+            except ValueError:
+                pass
+
+    if request.client and request.client.host:
+        return request.client.host
+
+    return "unknown"
+
+
+class SlidingWindowRateLimiter:
+    """Thread-safe, memory-bounded sliding-window rate limiter."""
+
+    WINDOW_SECONDS = 60.0
+
+    def __init__(
+        self,
+        global_limit: int,
+        max_clients: int = 2000,
+        clock=time.monotonic,
+    ):
+        self.global_limit = global_limit
+        self.max_clients = max_clients
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._client_buckets: OrderedDict[str, deque[float]] = OrderedDict()
+        self._global_bucket: deque[float] = deque()
+
+    def _prune_deque(self, dq: deque[float], cutoff: float) -> None:
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+
+    def _cleanup_expired_buckets(self, cutoff: float) -> None:
+        expired_keys = [
+            key
+            for key, dq in self._client_buckets.items()
+            if not dq or dq[-1] <= cutoff
+        ]
+        for key in expired_keys:
+            del self._client_buckets[key]
+
+        while len(self._client_buckets) >= self.max_clients:
+            self._client_buckets.popitem(last=False)
+
+    def check(self, scope_key: str, client_id: str, limit: int) -> None:
+        now = self.clock()
+        cutoff = now - self.WINDOW_SECONDS
+        bucket_key = f"{scope_key}:{client_id}"
+
+        with self._lock:
+            self._prune_deque(self._global_bucket, cutoff)
+
+            if len(self._global_bucket) >= self.global_limit:
+                retry_after = max(
+                    1,
+                    math.ceil(self._global_bucket[0] + self.WINDOW_SECONDS - now),
+                )
+                raise HTTPException(
+                    status_code=429,
+                    detail=(
+                        "Server rate limit exceeded. "
+                        f"Please try again in {retry_after} seconds."
+                    ),
+                    headers={"Retry-After": str(retry_after)},
+                )
+
+            bucket = self._client_buckets.get(bucket_key)
+            if bucket is None:
+                if len(self._client_buckets) >= self.max_clients:
+                    self._cleanup_expired_buckets(cutoff)
+                bucket = deque()
+                self._client_buckets[bucket_key] = bucket
+            else:
+                self._prune_deque(bucket, cutoff)
+                self._client_buckets.move_to_end(bucket_key)
+
+            if len(bucket) >= limit:
+                retry_after = max(
+                    1,
+                    math.ceil(bucket[0] + self.WINDOW_SECONDS - now),
+                )
+                raise HTTPException(
+                    status_code=429,
+                    detail=(
+                        "Too many requests. "
+                        f"Please try again in {retry_after} seconds."
+                    ),
+                    headers={"Retry-After": str(retry_after)},
+                )
+
+            bucket.append(now)
+            self._global_bucket.append(now)
+
+
+class _BodyTooLargeError(Exception):
+    pass
+
+
+class RequestSizeLimitMiddleware:
+    """Pure ASGI middleware enforcing MAX_REQUEST_BODY_BYTES before JSON parsing."""
+
+    def __init__(self, app: ASGIApp, max_bytes: int):
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def _send_json_error(
+        self, send: Send, status_code: int, detail: str
+    ) -> None:
+        payload = json.dumps({"detail": detail}).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status_code,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(payload)).encode("ascii")),
+                ],
+            }
+        )
+        await send(
+            {
+                "type": "http.response.body",
+                "body": payload,
+                "more_body": False,
+            }
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        method = scope.get("method", "GET").upper()
+        if method not in {"POST", "PUT", "PATCH"}:
+            await self.app(scope, receive, send)
+            return
+
+        headers = dict(scope.get("headers", []))
+        raw_cl = headers.get(b"content-length")
+        if raw_cl is not None:
+            try:
+                content_length = int(raw_cl.decode("ascii").strip())
+                if content_length < 0:
+                    raise ValueError("Negative Content-Length")
+            except (UnicodeDecodeError, ValueError):
+                await self._send_json_error(
+                    send, 400, "Invalid Content-Length header."
+                )
+                return
+
+            if content_length > self.max_bytes:
+                await self._send_json_error(
+                    send,
+                    413,
+                    (
+                        f"Request body is too large "
+                        f"(limit: {self.max_bytes} bytes)."
+                    ),
+                )
+                return
+
+        received_bytes = 0
+        response_started = False
+
+        async def wrapped_send(message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        async def limited_receive():
+            nonlocal received_bytes
+            message = await receive()
+            if message["type"] == "http.request":
+                body = message.get("body", b"")
+                received_bytes += len(body)
+                if received_bytes > self.max_bytes:
+                    raise _BodyTooLargeError()
+            return message
+
+        try:
+            await self.app(scope, limited_receive, wrapped_send)
+        except _BodyTooLargeError:
+            if not response_started:
+                await self._send_json_error(
+                    send,
+                    413,
+                    (
+                        f"Request body is too large "
+                        f"(limit: {self.max_bytes} bytes)."
+                    ),
+                )
 
 
 # ============================================================
@@ -179,18 +522,203 @@ class Article:
 
 
 # ============================================================
+# SSRF & DNS Rebinding Protection
+# ============================================================
+
+def is_public_ip(ip_str: str) -> bool:
+    """Return True only if ip_str is a globally routable public IP."""
+    if "%" in ip_str:
+        return False
+
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+
+    if (
+        not ip.is_global
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        return False
+
+    return True
+
+
+async def resolve_public_ips(host: str, port: int) -> list[str]:
+    """
+    Resolve host once and verify that every returned IP is public.
+    Prevents SSRF and DNS rebinding when paired with pinned IP connections.
+    """
+    clean_host = host.strip("[]")
+
+    try:
+        ipaddress.ip_address(clean_host)
+        if not is_public_ip(clean_host):
+            raise ValueError(
+                "Access to private or non-public IP addresses is blocked."
+            )
+        return [clean_host]
+    except ValueError as err:
+        if "blocked" in str(err):
+            raise
+
+    loop = asyncio.get_running_loop()
+
+    try:
+        addr_info = await loop.getaddrinfo(
+            clean_host,
+            port,
+            type=socket.SOCK_STREAM
+        )
+    except socket.gaierror as err:
+        raise ValueError(
+            "Could not resolve the website hostname."
+        ) from err
+
+    if not addr_info:
+        raise ValueError("Could not resolve the website hostname.")
+
+    public_ips: list[str] = []
+
+    for _, _, _, _, sockaddr in addr_info:
+        ip_str = sockaddr[0]
+        if not is_public_ip(ip_str):
+            raise ValueError(
+                "Access to private or non-public IP addresses is blocked."
+            )
+        if ip_str not in public_ips:
+            public_ips.append(ip_str)
+
+    if not public_ips:
+        raise ValueError("Could not resolve a public IP address.")
+
+    return public_ips
+
+
+class SSRFProtectedNetworkBackend(httpcore.AsyncNetworkBackend):
+    """
+    Network backend that resolves DNS once, blocks non-public IPs, and
+    connects directly to the validated IP so TLS SNI, certificate
+    verification, and Host headers still use the original hostname.
+    """
+
+    def __init__(self, inner: httpcore.AsyncNetworkBackend | None = None):
+        if inner is None:
+            from httpcore._backends.auto import AutoBackend
+            inner = AutoBackend()
+        self._inner = inner
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options=None,
+    ) -> httpcore.AsyncNetworkStream:
+        public_ips = await resolve_public_ips(host, port)
+
+        last_error: Exception | None = None
+        for ip in public_ips:
+            try:
+                return await self._inner.connect_tcp(
+                    host=ip,
+                    port=port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (httpcore.ConnectError, OSError) as err:
+                last_error = err
+                continue
+
+        if last_error is not None:
+            raise last_error
+
+        raise httpcore.ConnectError("Failed to connect to resolved public IP.")
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options=None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise ValueError("Unix domain sockets are not allowed.")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+class SSRFProtectedTransport(httpx.AsyncHTTPTransport):
+    """httpx AsyncHTTPTransport backed by SSRFProtectedNetworkBackend."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._pool._network_backend = SSRFProtectedNetworkBackend(
+            self._pool._network_backend
+        )
+
+
+async def run_in_threadpool_shielded(func, *args):
+    """
+    Execute func in threadpool and wait for completion even if the caller
+    is cancelled/timed out, preventing premature semaphore release while
+    CPU work is still running in a background thread.
+    """
+    task = asyncio.ensure_future(run_in_threadpool(func, *args))
+    try:
+        return await asyncio.shield(task)
+    except BaseException:
+        if not task.done():
+            with suppress(Exception):
+                await task
+        raise
+
+
+@asynccontextmanager
+async def acquire_slot(semaphore: asyncio.Semaphore, timeout: float = SEMAPHORE_ACQUIRE_TIMEOUT_SEC):
+    """Acquire a concurrency slot with bounded wait, failing fast with 503."""
+    try:
+        await asyncio.wait_for(semaphore.acquire(), timeout=timeout)
+    except asyncio.TimeoutError as err:
+        raise HTTPException(
+            status_code=503,
+            detail="The server is currently busy. Please try again in a few seconds.",
+        ) from err
+    try:
+        yield
+    finally:
+        semaphore.release()
+
+
+# ============================================================
 # Web Scraper
 # ============================================================
 
 class NewsScraper:
 
     HEADERS = {
-        "User-Agent": "Mozilla/5.0 (FakeScan/3.1)"
+        "User-Agent": "Mozilla/5.0 (FakeScan/3.1)",
+        "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+        "Accept-Encoding": "gzip, deflate, identity",
     }
 
     TIMEOUT = 12
 
-    MAX_RESPONSE_SIZE = 2 * 1024 * 1024
+    MAX_RESPONSE_SIZE = MAX_RESPONSE_SIZE
+
+    _STRIP_HEAVY_TAGS_RE = re.compile(
+        r"<(script|style|svg|noscript)\b[^>]*>.*?</\1>",
+        flags=re.IGNORECASE | re.DOTALL,
+    )
 
     def validate_url(self, url: str) -> str:
 
@@ -227,6 +755,16 @@ class NewsScraper:
 
         hostname = parsed.hostname.lower().rstrip(".")
 
+        try:
+            ipaddress.ip_address(hostname.strip("[]"))
+            raise ValueError(
+                "Direct IP addresses are not allowed. "
+                "Please use a supported news domain or Text Analysis."
+            )
+        except ValueError as err:
+            if "Direct IP addresses are not allowed" in str(err):
+                raise
+
         allowed = any(
             hostname == domain
             or hostname.endswith("." + domain)
@@ -236,7 +774,7 @@ class NewsScraper:
         if not allowed:
             raise ValueError(
                 "Unsupported news domain. "
-                "Please use text analysis instead."
+                "Please copy the article text and use Text Analysis instead."
             )
 
         return url
@@ -247,45 +785,59 @@ class NewsScraper:
         url: str
     ) -> Article:
 
-        soup = BeautifulSoup(html, "html.parser")
+        # Pre-strip heavy non-content tags before building the DOM tree
+        # to reduce RAM and CPU usage on constrained containers.
+        cleaned_html = self._STRIP_HEAVY_TAGS_RE.sub(" ", html)
+        soup = BeautifulSoup(cleaned_html, "html.parser")
+        del cleaned_html
 
-        title_tag = soup.find("h1") or soup.find("title")
+        try:
+            for element in soup([
+                "script",
+                "style",
+                "nav",
+                "footer",
+                "header",
+                "aside",
+                "noscript",
+                "svg"
+            ]):
+                element.decompose()
 
-        title = (
-            title_tag.get_text(" ", strip=True)
-            if title_tag
-            else "Untitled article"
-        )
+            title_tag = soup.find("h1") or soup.find("title")
 
-        for element in soup([
-            "script",
-            "style",
-            "nav",
-            "footer",
-            "header",
-            "aside",
-            "noscript"
-        ]):
-            element.decompose()
+            title = (
+                title_tag.get_text(" ", strip=True)
+                if title_tag
+                else "Untitled article"
+            )
 
-        article_tag = (
-            soup.find("article")
-            or soup.find("main")
-            or soup
-        )
+            article_tag = (
+                soup.find("article")
+                or soup.find("main")
+                or soup
+            )
 
-        paragraphs = article_tag.find_all("p")
+            paragraphs = article_tag.find_all("p")
 
-        content = " ".join(
-            paragraph.get_text(" ", strip=True)
-            for paragraph in paragraphs
-            if paragraph.get_text(strip=True)
-        )
+            content = " ".join(
+                paragraph.get_text(" ", strip=True)
+                for paragraph in paragraphs
+                if paragraph.get_text(strip=True)
+            )
+        finally:
+            soup.decompose()
 
         if len(content.strip()) < 50:
+            logger.warning(
+                "[SCRAPER] Rejected %s: extracted content too short (%d chars)",
+                url,
+                len(content.strip()),
+            )
             raise ValueError(
-                "Not enough article content was found. "
-                "The website may block scraping."
+                "Not enough article content could be extracted. "
+                "The website may block scraping or require JavaScript. "
+                "Please copy the article text and use Text Analysis instead."
             )
 
         return Article(
@@ -293,6 +845,16 @@ class NewsScraper:
             content=content[:MAX_TEXT_LENGTH],
             url=url,
             source=urlsplit(url).hostname or ""
+        )
+
+    def _build_client(self) -> httpx.AsyncClient:
+        transport = SSRFProtectedTransport(trust_env=False)
+        return httpx.AsyncClient(
+            headers=self.HEADERS,
+            timeout=self.TIMEOUT,
+            follow_redirects=False,
+            trust_env=False,
+            transport=transport
         )
 
     async def scrape_async(self, url: str) -> Article:
@@ -306,12 +868,7 @@ class NewsScraper:
 
         current_url = self.validate_url(url)
 
-        async with httpx.AsyncClient(
-            headers=self.HEADERS,
-            timeout=self.TIMEOUT,
-            follow_redirects=False,
-            trust_env=False
-        ) as client:
+        async with self._build_client() as client:
 
             for _ in range(5):
 
@@ -352,26 +909,200 @@ class NewsScraper:
                             "The URL does not contain HTML."
                         )
 
-                    chunks = []
-                    total_size = 0
+                    content_length_header = response.headers.get(
+                        "content-length"
+                    )
+                    raw_encoding = response.headers.get(
+                        "content-encoding", "identity"
+                    )
+                    content_encoding = raw_encoding.strip().lower()
 
-                    async for chunk in response.aiter_bytes():
+                    if content_encoding not in {
+                        "",
+                        "identity",
+                        "gzip",
+                        "x-gzip",
+                        "deflate",
+                    }:
+                        logger.warning(
+                            "[SCRAPER] Rejected %s: unsupported Content-Encoding %r",
+                            current_url,
+                            raw_encoding,
+                        )
+                        raise ValueError(
+                            f"Unsupported content encoding: {raw_encoding}."
+                        )
 
-                        total_size += len(chunk)
+                    if content_length_header is not None:
+                        try:
+                            content_length = int(
+                                content_length_header.strip()
+                            )
+                        except ValueError:
+                            content_length = None
 
-                        if total_size > self.MAX_RESPONSE_SIZE:
+                        if (
+                            content_length is not None
+                            and content_length > self.MAX_RESPONSE_SIZE
+                        ):
+                            logger.warning(
+                                "[SCRAPER] Rejected %s: Content-Length %d bytes "
+                                "exceeds limit %d bytes (Content-Encoding: %s)",
+                                current_url,
+                                content_length,
+                                self.MAX_RESPONSE_SIZE,
+                                raw_encoding,
+                            )
                             raise ValueError(
                                 "The webpage is too large."
                             )
 
-                        chunks.append(chunk)
+                    buffer = bytearray()
+                    compressed_size = 0
+                    decompressed_size = 0
+                    decompressor = None
+                    first_deflate_chunk = True
 
-                    html = b"".join(chunks).decode(
+                    if content_encoding in {"gzip", "x-gzip"}:
+                        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                    elif content_encoding == "deflate":
+                        decompressor = zlib.decompressobj(zlib.MAX_WBITS)
+
+                    async for raw_chunk in response.aiter_raw():
+
+                        compressed_size += len(raw_chunk)
+
+                        if compressed_size > self.MAX_RESPONSE_SIZE:
+                            logger.warning(
+                                "[SCRAPER] Rejected %s: compressed size %d bytes "
+                                "exceeds limit %d bytes (Content-Length: %s, "
+                                "Content-Encoding: %s)",
+                                current_url,
+                                compressed_size,
+                                self.MAX_RESPONSE_SIZE,
+                                content_length_header or "unknown",
+                                raw_encoding,
+                            )
+                            raise ValueError(
+                                "The webpage is too large."
+                            )
+
+                        if decompressor is None:
+                            decompressed_size += len(raw_chunk)
+                            if decompressed_size > self.MAX_RESPONSE_SIZE:
+                                logger.warning(
+                                    "[SCRAPER] Rejected %s: size %d bytes "
+                                    "exceeds limit %d bytes (Content-Length: %s, "
+                                    "Content-Encoding: %s)",
+                                    current_url,
+                                    decompressed_size,
+                                    self.MAX_RESPONSE_SIZE,
+                                    content_length_header or "unknown",
+                                    raw_encoding,
+                                )
+                                raise ValueError(
+                                    "The webpage is too large."
+                                )
+                            buffer.extend(raw_chunk)
+                            continue
+
+                        pending = raw_chunk
+                        while pending:
+                            remaining = self.MAX_RESPONSE_SIZE - decompressed_size
+                            if remaining <= 0:
+                                logger.warning(
+                                    "[SCRAPER] Rejected %s: decompressed size "
+                                    "exceeds limit %d bytes (compressed: %d bytes, "
+                                    "Content-Encoding: %s)",
+                                    current_url,
+                                    self.MAX_RESPONSE_SIZE,
+                                    compressed_size,
+                                    raw_encoding,
+                                )
+                                raise ValueError(
+                                    "The webpage is too large."
+                                )
+
+                            try:
+                                out = decompressor.decompress(
+                                    pending, max_length=remaining
+                                )
+                                first_deflate_chunk = False
+                            except zlib.error as err:
+                                if (
+                                    content_encoding == "deflate"
+                                    and first_deflate_chunk
+                                ):
+                                    first_deflate_chunk = False
+                                    decompressor = zlib.decompressobj(
+                                        -zlib.MAX_WBITS
+                                    )
+                                    out = decompressor.decompress(
+                                        pending, max_length=remaining
+                                    )
+                                else:
+                                    raise ValueError(
+                                        "Could not decompress the webpage response."
+                                    ) from err
+
+                            if out:
+                                decompressed_size += len(out)
+                                buffer.extend(out)
+
+                            pending = decompressor.unconsumed_tail
+                            if pending and decompressed_size >= self.MAX_RESPONSE_SIZE:
+                                logger.warning(
+                                    "[SCRAPER] Rejected %s: decompressed size "
+                                    "exceeds limit %d bytes (compressed: %d bytes, "
+                                    "Content-Encoding: %s)",
+                                    current_url,
+                                    self.MAX_RESPONSE_SIZE,
+                                    compressed_size,
+                                    raw_encoding,
+                                )
+                                raise ValueError(
+                                    "The webpage is too large."
+                                )
+
+                    if decompressor is not None:
+                        remaining = self.MAX_RESPONSE_SIZE - decompressed_size
+                        if remaining <= 0 and decompressor.unconsumed_tail:
+                            raise ValueError("The webpage is too large.")
+                        try:
+                            flushed = decompressor.flush(max(remaining, 1))
+                        except zlib.error as err:
+                            raise ValueError(
+                                "Could not decompress the webpage response."
+                            ) from err
+                        if flushed:
+                            if decompressed_size + len(flushed) > self.MAX_RESPONSE_SIZE:
+                                logger.warning(
+                                    "[SCRAPER] Rejected %s: flushed decompressed size "
+                                    "exceeds limit %d bytes",
+                                    current_url,
+                                    self.MAX_RESPONSE_SIZE,
+                                )
+                                raise ValueError("The webpage is too large.")
+                            decompressed_size += len(flushed)
+                            buffer.extend(flushed)
+
+                    logger.info(
+                        "[SCRAPER] Downloaded %s: %d bytes decompressed "
+                        "(%d bytes compressed, Content-Length: %s, Content-Encoding: %s)",
+                        current_url,
+                        decompressed_size,
+                        compressed_size,
+                        content_length_header or "unknown",
+                        raw_encoding,
+                    )
+
+                    html = buffer.decode(
                         response.encoding or "utf-8",
                         errors="replace"
                     )
+                    del buffer
 
-                    return await run_in_threadpool(
+                    return await run_in_threadpool_shielded(
                         self.parse_article,
                         html,
                         current_url
@@ -644,7 +1375,12 @@ scraper = NewsScraper()
 
 prediction_slots = asyncio.Semaphore(1)
 
-scraping_slots = asyncio.Semaphore(2)
+scraping_slots = asyncio.Semaphore(1)
+
+rate_limiter = SlidingWindowRateLimiter(
+    global_limit=RATE_LIMIT_GLOBAL_PER_MIN,
+    max_clients=RATE_LIMIT_MAX_CLIENTS,
+)
 
 
 # ============================================================
@@ -663,6 +1399,12 @@ async def lifespan(app: FastAPI):
     logger.info(
         "[APP] URL scraping: %s",
         "ENABLED" if ENABLE_URL_SCRAPING else "DISABLED"
+    )
+
+    logger.info(
+        "[APP] Max scraper response size: %.2f MiB (%d bytes)",
+        MAX_RESPONSE_SIZE / (1024 * 1024),
+        MAX_RESPONSE_SIZE,
     )
 
     await run_in_threadpool(classifier.load)
@@ -709,6 +1451,11 @@ app.add_middleware(
     allow_credentials=False
 )
 
+app.add_middleware(
+    RequestSizeLimitMiddleware,
+    max_bytes=MAX_REQUEST_BODY_BYTES,
+)
+
 
 # ============================================================
 # Pydantic Schemas
@@ -749,12 +1496,16 @@ async def classify_text(text: str):
 
     try:
 
-        async with prediction_slots:
+        async with acquire_slot(prediction_slots):
 
-            return await run_in_threadpool(
+            return await run_in_threadpool_shielded(
                 classifier.predict,
                 text
             )
+
+    except HTTPException:
+
+        raise
 
     except ValueError as error:
 
@@ -842,7 +1593,13 @@ async def health():
 # ============================================================
 
 @app.post("/predict")
-async def predict(body: TextInput):
+async def predict(body: TextInput, request: Request):
+
+    rate_limiter.check(
+        "predict",
+        get_client_identifier(request),
+        RATE_LIMIT_PREDICT_PER_MIN,
+    )
 
     ensure_model_ready()
 
@@ -893,7 +1650,7 @@ async def predict(body: TextInput):
 # ============================================================
 
 @app.post("/predict-url")
-async def predict_url(body: URLInput):
+async def predict_url(body: URLInput, request: Request):
 
     # Disabled by default for public deployments.
     if not ENABLE_URL_SCRAPING:
@@ -906,13 +1663,19 @@ async def predict_url(body: URLInput):
             )
         )
 
+    rate_limiter.check(
+        "predict-url",
+        get_client_identifier(request),
+        RATE_LIMIT_URL_PER_MIN,
+    )
+
     ensure_model_ready()
 
     total_start = time.perf_counter()
 
     try:
 
-        async with scraping_slots:
+        async with acquire_slot(scraping_slots):
 
             article = await scraper.scrape_async(
                 body.url
@@ -934,13 +1697,35 @@ async def predict_url(body: URLInput):
             )
         )
 
+    except httpx.HTTPStatusError as error:
+
+        status_code = error.response.status_code
+
+        if status_code in {401, 403, 429, 451}:
+            detail = (
+                f"This website blocked automated scraping (HTTP {status_code}). "
+                "Please copy the article text and use Text Analysis instead."
+            )
+        else:
+            detail = (
+                f"Could not retrieve the article (HTTP {status_code}). "
+                "The website may block scraping. "
+                "Please copy the article text and use Text Analysis instead."
+            )
+
+        raise HTTPException(
+            status_code=400,
+            detail=detail
+        )
+
     except httpx.HTTPError:
 
         raise HTTPException(
             status_code=400,
             detail=(
                 "Could not retrieve the article. "
-                "The website may block scraping."
+                "The website may block scraping. "
+                "Please copy the article text and use Text Analysis instead."
             )
         )
 

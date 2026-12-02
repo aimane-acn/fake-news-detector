@@ -1,157 +1,199 @@
+# 🧠 FakeScan — Fake News Detection API (DistilBERT + ONNX INT8)
 
-# 🧠 FakeScan — Fake News Detection API (DistilBERT)
+FakeScan is an academic AI prototype that classifies news text and online articles as **RELIABLE** or **FAKE** using a fine-tuned DistilBERT model optimized with ONNX and dynamic INT8 quantization for lightweight CPU inference.
 
-A full-stack AI project that detects potentially fake or reliable news using NLP and Deep Learning with a fine-tuned DistilBERT model, optimized with ONNX INT8 quantization for efficient CPU inference.
+> **Disclaimer:** FakeScan is an AI classification prototype, not an independent fact-checking service. Predictions may be inaccurate, even for articles from reputable news outlets.
 
 ---
 
 ## 🌐 Live Demo
 
-🚀 [Try FakeScan Online](https://fake-news-detector-2290e.containers.snapdeploy.app/)
+🚀 [Try FakeScan Online](https://aimane-fakescan-2290e.containers.snapdeploy.app/)
 
-> The application is hosted on SnapDeploy. The first request may take a few moments due to free-tier cold starts.
+> The first request may take up to 90 seconds due to cold start. Please be patient.
 
 ---
 
 ## 🚀 Features
 
-* 🔍 Fake vs reliable news classification
-* 📊 Prediction confidence scores
-* 🧠 Fine-tuned DistilBERT model
-* ⚡ Optimized ONNX INT8 inference
-* 🎨 Interactive web interface
-* 🐳 Docker containerization
-* ☁️ Cloud deployment on SnapDeploy
+* **Text Analysis**: Classifies pasted headlines and news articles.
+* **URL Analysis**: Extracts and classifies content from supported news websites.
+* **ONNX INT8 Inference**: Optimized CPU inference without heavy training dependencies.
+* **Secure API**: SSRF protection, DNS rebinding protection, rate limiting, request size limits, and bounded decompression.
+* **Interactive API Documentation**: Swagger UI available at `/docs`.
+* **Responsive Web Interface**: Simple interface for text and URL analysis.
+
+### Supported News Websites
+
+CNN, BBC, Reuters, AP News, The New York Times, The Guardian, Al Jazeera, CNBC, NBC News, ABC News, Fox News, The Washington Post, USA Today, The Independent, and Forbes.
 
 ---
 
-## 🏗️ Tech Stack
+## 🏗️ Architecture & Tech Stack
 
-* Python, FastAPI
-* PyTorch, Hugging Face Transformers
-* ONNX Runtime, INT8 Quantization
-* HTML / CSS / JavaScript
-* Docker, SnapDeploy
+* **Backend**: Python 3.12.10, FastAPI, Uvicorn
+* **Deep Learning**: DistilBERT, PyTorch, Hugging Face
+* **Inference**: ONNX Runtime, Dynamic INT8, Tokenizers, NumPy
+* **Web Scraping**: HTTPX, HTTPCore, BeautifulSoup4
+* **Frontend**: HTML, CSS, JavaScript
+* **Deployment**: Docker ARM64, SnapDeploy
 
 ---
 
 ## 📊 Model Performance
 
-| Metric | Result |
-|--------|--------|
-| Training samples | 800 |
-| Testing samples | 200 |
-| Original model accuracy | 95.5% |
-| ONNX prediction agreement | 5/5 samples |
-| Original ONNX model size | 255.53 MiB |
-| Quantized model size | 132.64 MiB |
-| Model size reduction | 48.09% |
+| Metric | Value |
+|--------|-------|
+| Base model | DistilBERT (`distilbert-base-uncased`) |
+| Dataset | ISOT Fake News Dataset |
+| Dataset size | 1,000 balanced articles |
+| Training / Testing | 800 / 200 articles |
+| Training epochs | 1 |
+| Original PyTorch test accuracy | **95.5%** |
+| ONNX INT8 validation | 5/5 matching predictions |
+| Full ONNX INT8 test accuracy | Not yet evaluated |
+| Original model size (FP32) | 255.53 MiB |
+| Quantized model size (INT8) | 132.64 MiB |
+| Model size reduction | **48.09%** |
 
-> The 95.5% accuracy was measured on the original PyTorch model. Full evaluation of the quantized model is still pending.
+### Model Limitations
+
+* Only the first 128 tokens of each article are analyzed.
+* The model was primarily trained on English news.
+* Predictions may be affected by dataset bias and changes in news content over time.
+* Model confidence does not guarantee factual accuracy.
 
 ---
 
-## 📦 Installation
+## 📦 Local Installation & Startup
 
 ```bash
 git clone https://github.com/aimane-acn/fake-news-detector.git
 cd fake-news-detector
 
 python -m venv venv_render
-
-# Windows PowerShell
-.\venv_render\Scripts\Activate.ps1
-
-# Linux / macOS
-source venv_render/bin/activate
-
-pip install -r requirements-render.txt
 ```
 
----
+Activate the virtual environment:
 
-## 🚀 Run the API
+```powershell
+# Windows PowerShell
+.\venv_render\Scripts\Activate.ps1
+```
 
 ```bash
+# Linux / macOS
+source venv_render/bin/activate
+```
+
+Install dependencies and start the application:
+
+```bash
+pip install -r requirements-render.txt
 python -m uvicorn main_onnx:app --host 127.0.0.1 --port 8000
 ```
 
-Open in your browser:
-
-```text
-http://127.0.0.1:8000
-```
-
-The pretrained ONNX model is automatically downloaded from Hugging Face if it is not available locally.
-
-No manual training is required.
+Open `http://127.0.0.1:8000` in your browser.
 
 ---
 
-## 🐳 Run with Docker
+## ⚙️ Environment Variables
+
+| Variable | Default |
+|----------|---------|
+| `PORT` | `8000` |
+| `MODEL_SOURCE` | `auto` |
+| `HF_MODEL_ID` | `aimane-acn/fake-news-distilbert-onnx` |
+| `ENABLE_URL_SCRAPING` | `false` (`true` in Docker) |
+| `MAX_RESPONSE_SIZE_MB` | `5` |
+| `MAX_REQUEST_BODY_BYTES` | `524288` |
+| `RATE_LIMIT_PREDICT_PER_MIN` | `20` |
+| `RATE_LIMIT_URL_PER_MIN` | `5` |
+| `RATE_LIMIT_GLOBAL_PER_MIN` | `60` |
+| `TRUST_PROXY_HEADERS` | `false` |
+
+---
+
+## 🔌 API Endpoints
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/` | Web interface |
+| GET | `/health` | Application and model status |
+| POST | `/predict` | Text classification |
+| POST | `/predict-url` | URL extraction and classification |
+| GET | `/metrics` | Model performance metrics |
+| GET | `/docs` | Interactive API documentation |
+
+---
+
+## 🔒 Security & Testing
+
+* SSRF and DNS rebinding protection with validated IP pinning.
+* Strict domain allowlist and redirect validation.
+* HTTP request size limits (`413`).
+* Sliding-window rate limiting (`429`).
+* Bounded gzip/deflate decompression.
+* Controlled concurrency and request timeouts.
+* Non-root Docker container.
+* **28/28 automated tests passed.**
+* **Production dependencies audited using pip-audit.**
+
+Run the automated tests:
 
 ```bash
-docker build -t fakescan-onnx .
-docker run -d --name fakescan -p 8000:8000 fakescan-onnx
+python -m unittest discover -s tests -v
 ```
 
 ---
 
-## 📡 API Endpoints
+## 🐳 Docker & Deployment
 
-* GET `/` → Web interface
-* POST `/predict` → Classify news text
-* POST `/predict-url` → Classify article from URL (disabled in production)
-* GET `/health` → System status
-* GET `/metrics` → Model performance
-* GET `/docs` → Interactive API documentation
+FakeScan is deployed on SnapDeploy using an optimized Linux ARM64 Docker image.
 
----
+### Production Configuration
 
-## 📚 Dataset and Training
+| Resource | Configuration |
+|----------|---------------|
+| Architecture | `linux/arm64` |
+| RAM | 512 MiB |
+| CPU | 0.25 vCPU |
+| Runtime | ONNX Runtime CPU |
+| Quantization | Dynamic INT8 |
+| Port | 8000 |
 
-This project uses a balanced subset of the **ISOT Fake News Dataset**.
-
-The original model can be retrained by installing the training dependencies in a separate Python environment:
+Build the Docker image:
 
 ```bash
-pip install -r requirements.txt
-python train.py
+docker buildx build --platform linux/arm64 -t fakescan-onnx:arm64 --load .
 ```
 
-To export and quantize the trained model:
+Run the container:
 
 ```bash
-python export_onnx.py
+docker run -d --name fakescan --memory=512m --cpus=0.25 -p 8000:8000 fakescan-onnx:arm64
 ```
 
 ---
 
-## ⚠️ Important Notes
+## 🤗 Hugging Face Models
 
-* The model primarily supports English-language news.
-* URL scraping is disabled in production for security reasons.
-* Predictions are based on learned patterns, not independent fact-checking.
-* Cloud deployment uses CPU inference without requiring a GPU.
+* [Original DistilBERT Model](https://huggingface.co/aimane-acn/fake-news-distilbert)
+* [Optimized ONNX INT8 Model](https://huggingface.co/aimane-acn/fake-news-distilbert-onnx)
 
 ---
 
 ## 📌 Future Improvements
 
-* Multilingual support (Arabic / French)
-* Training on a larger dataset
-* Full evaluation of the quantized model
-* Secure URL scraping
-* External fact-checking integration
+* Expand the training dataset with recent and diverse news articles.
+* Improve model generalization and confidence calibration.
+* Evaluate ONNX INT8 on the complete test dataset.
+* Support longer articles through segment-based analysis.
+* Update and validate historical training dependencies.
+* Integrate multilingual support and external fact-checking APIs.
 
 ---
 
 ## 👨‍💻 Author
 
 **ACHIBANE Aimane**
-
-Master's Student in Data Analytics & Artificial Intelligence.
-
----
-
-⭐ If you like this project, consider giving it a star on GitHub!

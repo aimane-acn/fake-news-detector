@@ -3,6 +3,10 @@
 .git/
 .gitignore
 
+# Tests
+tests/
+.pytest_cache/
+
 # Virtual environments
 venv/
 venv_render/
@@ -34,9 +38,18 @@ export_onnx.py
 main.py
 requirements.txt
 
-# Environment variables
+# Environment variables & secrets
 .env
 .env.*
+*.pem
+*.key
+
+# Archives & temporary files
+*.tar
+*.zip
+*.tmp
+*.log
+*.bak
 
 # Local cache
 .cache/

@@ -8,7 +8,6 @@ ENV PYTHONUNBUFFERED=1 \
     MODEL_SOURCE=huggingface \
     HF_MODEL_ID=aimane-acn/fake-news-distilbert-onnx \
     HF_HOME=/app/.cache/huggingface \
-    ENABLE_URL_SCRAPING=false \
     HF_HUB_DISABLE_TELEMETRY=1 \
     TOKENIZERS_PARALLELISM=false \
     OMP_NUM_THREADS=1 \
@@ -45,6 +44,10 @@ RUN python -c "from huggingface_hub import hf_hub_download; import os; repo=os.e
 # Run as non-root user
 RUN useradd --create-home --uid 10001 appuser && \
     chown -R appuser:appuser /app
+
+# URL scraping configuration
+ENV ENABLE_URL_SCRAPING=true \
+    MAX_RESPONSE_SIZE_MB=5
 
 USER appuser
 
