@@ -706,21 +706,34 @@
     }
 
     /* ==============================
-       AI DISCLAIMER
+       IMPORTANT NOTICE BANNER
     ============================== */
 
-    .disclaimer {
-      margin-top: 12px;
-      padding: 10px 14px;
-      background: rgba(255, 181, 71, 0.04);
-      border-left: 2px solid var(--orange);
-      color: var(--muted);
-      font-size: 0.72rem;
+    .important-notice {
+      margin: 0 0 20px;
+      padding: 14px 18px;
+      background: rgba(255, 179, 64, 0.08);
+      border: 1px solid #FFB340;
+      color: var(--text);
+      font-size: 0.85rem;
       line-height: 1.6;
     }
 
-    .disclaimer strong {
-      color: var(--orange);
+    .important-notice-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      color: #FFB340;
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      font-weight: 700;
+      letter-spacing: 1.2px;
+      margin-bottom: 6px;
+    }
+
+    .important-notice p {
+      margin: 0;
+      color: var(--text);
     }
 
     /* ==============================
@@ -938,6 +951,16 @@
         font-size: 1.5rem;
       }
 
+      .important-notice {
+        padding: 12px 14px;
+        font-size: 0.78rem;
+        margin-bottom: 16px;
+      }
+
+      .important-notice-title {
+        font-size: 0.72rem;
+      }
+
       footer {
         padding: 16px;
         justify-content: center;
@@ -1032,6 +1055,19 @@
       </div>
 
     </section>
+
+    <!-- IMPORTANT NOTICE -->
+
+    <div class="important-notice" role="note" aria-label="Important notice">
+      <div class="important-notice-title">
+        <span aria-hidden="true">⚠️</span>
+        <span>IMPORTANT NOTICE</span>
+      </div>
+      <p>
+        FakeScan may sometimes give incorrect results due to limitations in the
+        data used to train the AI model. Always verify information independently.
+      </p>
+    </div>
 
     <!-- ANALYSIS TABS -->
 
@@ -1304,17 +1340,6 @@
           <div class="meta-val" id="meta-type">—</div>
           <div class="meta-key">Analysis Mode</div>
         </div>
-
-      </div>
-
-      <div class="disclaimer">
-
-        <strong>⚠ AI DISCLAIMER:</strong>
-
-        FakeScan provides AI-based statistical predictions using only the first
-        128 tokens of text, not verified factual assessments. Confidence scores
-        are not proof of truth, and results may be inaccurate even for articles
-        from reputable news sources. Always verify information using trusted sources.
 
       </div>
 
